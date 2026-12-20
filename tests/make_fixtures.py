@@ -1,6 +1,6 @@
 """Generate synthetic test tracks for smoke-testing the pipeline.
 
-Creates three short electronic-style loops with clear keys and tempos:
+Creates three 32-bar electronic-style loops with clear keys and tempos:
   fixture_am_124.wav — A minor, 124 BPM
   fixture_em_128.wav — E minor, 128 BPM
   fixture_cm_93.wav  — C minor, 93 BPM (tempo outlier for --bpm-anchor tests)
@@ -73,10 +73,12 @@ def main() -> None:
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("tests/fixtures")
     outdir.mkdir(parents=True, exist_ok=True)
 
+    # 32 bars each (~60-80s) so a 32-beat crossfade is a realistic 8-bar
+    # transition rather than the whole track.
     # A minor: A2 = 110 Hz ; E minor: E2 = 82.41 Hz ; C minor: C3 = 130.81 Hz
-    am = make_track(124.0, 110.0)
-    em = make_track(128.0, 82.41)
-    cm = make_track(93.0, 130.81)
+    am = make_track(124.0, 110.0, bars=32)
+    em = make_track(128.0, 82.41, bars=32)
+    cm = make_track(93.0, 130.81, bars=32)
 
     sf.write(outdir / "fixture_am_124.wav", am, SR)
     sf.write(outdir / "fixture_em_128.wav", em, SR)

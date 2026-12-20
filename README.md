@@ -48,7 +48,7 @@ by file size + mtime), so re-runs are instant. Use `--no-cache` to force re-anal
 | Key | CQT chroma + Krumhansl-Schmuckler profiles | mapped to Camelot notation (`autodd/camelot.py`) |
 | Ordering | greedy nearest-neighbour | harmonic compatibility dominates; BPM continuity breaks ties |
 | Tempo matching | `rubberband` (R3 engine) | time-stretch only, no pitch shift |
-| Crossfade | numpy, equal-power | `crossfade_beats` length, aligned to the outgoing track's beat grid |
+| Crossfade | numpy, equal-power + bass swap | beat-phase-locked: each transition's fade starts on a downbeat of the outgoing track, and the incoming track is shifted so its first beat lands on it — kicks stay locked through the transition. The low band (<200 Hz) swaps over 8 beats so only one bassline plays at a time; mids/highs crossfade equal-power over the full `crossfade_beats` window. |
 
 Camelot compatibility: same number = perfect (relative major/minor swap also
 counts), ±1 around the wheel = adjacent, same letter = mode mix, else clash.
@@ -64,7 +64,7 @@ counts), ±1 around the wheel = adjacent, same letter = mode mix, else clash.
 ## Test fixtures
 
 ```sh
-uv run python tests/make_fixtures.py   # writes tests/fixtures/*.wav
+uv run python tests/make_fixtures.py   # writes tests/fixtures/*.wav (32-bar loops)
 uv run autodd scan tests/fixtures
 uv run autodd mix tests/fixtures -o /tmp/test-mix.wav
 ```

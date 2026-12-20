@@ -3,8 +3,9 @@
 Pipeline per track:
   1. ffmpeg decodes any format to a float32 WAV at the render sample rate.
   2. rubberband (R3 engine) time-stretches it to the target BPM (no pitch shift).
-  3. numpy assembles the mix: equal-power crossfades of `crossfade_beats` beats,
-     aligned so each fade-out completes on a beat of the outgoing track.
+  3. numpy assembles the mix: beat-phase-locked equal-power crossfades with a
+     bass swap on the low band, each fade starting on a downbeat of the
+     outgoing track.
 
 Known v0 limitation: the outgoing track is cut at the crossfade point, so track
 outros are truncated rather than played out. Outro-aware transitions are v1.
@@ -16,10 +17,17 @@ from pathlib import Path
 
 import numpy as np
 import soundfile as sf
+from scipy.signal import butter, filtfilt
 
 from .analysis.track import Analysis
 
 DEFAULT_SR = 44100
+
+# Bass swap during transitions: the low band (< this Hz) is handed from the
+# outgoing to the incoming track over BASS_SWAP_BEATS beats, so only one
+# bassline ever plays at full level through a transition.
+BASS_CROSSOVER_HZ = 200.0
+BASS_SWAP_BEATS = 8  # 2 bars
 
 # output extension -> ffmpeg encode args (None = write WAV directly)
 _ENCODE = {
@@ -52,6 +60,39 @@ def _stretch_with_rubberband(src: Path, dst: Path, tempo_ratio: float) -> None:
     )
     if proc.returncode != 0:
         raise RuntimeError(f"rubberband failed on {src.name}: {proc.stderr.strip()}")
+
+
+def _crossover(x: np.ndarray, sr: int, fc: float) -> tuple[np.ndarray, np.ndarray]:
+    """Split into low (< fc) and high (>= fc) bands, 4th-order Butterworth.
+
+    Zero-phase (filtfilt) so the split does not shift beat phase.
+    """
+    b, a = butter(4, fc / (sr / 2.0), btype="low")
+    low = filtfilt(b, a, x, axis=-1)
+    return low, x - low
+
+
+def _transition(a: np.ndarray, b: np.ndarray, sr: int, swap_samples: int) -> np.ndarray:
+    """Crossfade outgoing `a` into incoming `b`, both (channels, samples).
+
+    Mids/highs crossfade equal-power over the whole window. The low band gets
+    a faster bass swap over the first `swap_samples` samples: a's bass leaves
+    while b's bass enters, so only one bassline plays at a time.
+    """
+    n = a.shape[-1]
+    x = np.linspace(0.0, 1.0, n, endpoint=False)
+    fade_out = np.cos(0.5 * np.pi * x)  # equal power: cos^2 + sin^2 = 1
+    fade_in = np.sin(0.5 * np.pi * x)
+
+    s = min(max(0, swap_samples), n)
+    if s >= 64 and n >= 4096:  # crossover needs a window worth filtering
+        ramp = np.linspace(1.0, 0.0, s)
+        low_a, high_a = _crossover(a, sr, BASS_CROSSOVER_HZ)
+        low_b, high_b = _crossover(b, sr, BASS_CROSSOVER_HZ)
+        env_a = np.concatenate([ramp, np.zeros(n - s)])
+        env_b = 1.0 - env_a
+        return low_a * env_a + low_b * env_b + high_a * fade_out + high_b * fade_in
+    return a * fade_out + b * fade_in
 
 
 def _load_stereo(path: Path, sr: int) -> np.ndarray:
@@ -107,10 +148,12 @@ def render_mix(
 
             stretched.append(_load_stereo(final, sr))
 
-        # 3. assemble with beat-aligned equal-power crossfades
+        # 3. assemble with beat-phase-locked crossfades
+        swap_samples = int(round(BASS_SWAP_BEATS * 60.0 / target_bpm * sr))
         out = stretched[0]
         for i, cur in enumerate(stretched[1:], start=1):
             prev = analyses[i - 1]
+            nxt = analyses[i]
 
             # Outgoing track length in the render timeline, from the actual
             # stretched audio (more robust than duration * scale).
@@ -127,14 +170,17 @@ def render_mix(
                 out = np.concatenate([out, cur], axis=-1)
                 continue
 
-            # Start the fade on the last beat of the outgoing track that still
-            # leaves room for the full crossfade before the track ends. If the
-            # beat grid stops well before the end of the track (stale grid),
-            # fall back to the track's own end so it isn't truncated mid-way.
+            # Start the fade on the last downbeat of the outgoing track that
+            # still leaves room for the full crossfade before the track ends.
+            # Downbeats = every 4th beat from the track's first beat (assumes
+            # 4/4 with the first detected beat as the downbeat). If the beat
+            # grid stops well before the end of the track (stale grid), fall
+            # back to the track's own end so it isn't truncated mid-way.
             fade_end = max(0.0, duration - overlap_sec)
             t_cf = fade_end
             if beats.size:
-                valid = beats[beats <= fade_end + 1e-9]
+                grid = beats[::4] if beats.size >= 8 else beats
+                valid = grid[grid <= fade_end + 1e-9]
                 if valid.size:
                     beat_period = 60.0 / prev.bpm if prev.bpm > 0 else 0.0
                     if float(valid[-1]) >= fade_end - 4 * beat_period:
@@ -148,14 +194,20 @@ def render_mix(
             cut = max(n_ov, min(cut, out.shape[-1]))
             out = out[:, :cut]
 
-            x = np.linspace(0.0, 1.0, n_ov, endpoint=False)
-            fade_out = np.cos(0.5 * np.pi * x)  # equal power: cos^2 + sin^2 = 1
-            fade_in = np.sin(0.5 * np.pi * x)
+            # Phase-lock the incoming track: shift it so its first detected beat
+            # lands exactly on the outgoing track's fade-start downbeat. Both
+            # grids then run at the target tempo with beat 0 coincident, so the
+            # kicks stay locked through the whole transition.
+            head_start = 0
+            if nxt.beat_times and nxt.bpm > 0:
+                t_first = nxt.beat_times[0] * (nxt.bpm / target_bpm)
+                head_start = int(round(t_first * sr))
+                head_start = max(0, min(head_start, cur.shape[-1] - n_ov))
 
-            tail = out[:, -n_ov:] * fade_out
-            head = cur[:, :n_ov] * fade_in
-            mixed = tail + head
-            out = np.concatenate([out[:, :-n_ov], mixed, cur[:, n_ov:]], axis=-1)
+            mixed = _transition(out[:, -n_ov:], cur[:, head_start : head_start + n_ov],
+                                sr, swap_samples)
+            out = np.concatenate([out[:, :-n_ov], mixed,
+                                  cur[:, head_start + n_ov:]], axis=-1)
 
         # Peak safety: scale down only if the mix would clip.
         peak = float(np.max(np.abs(out))) if out.size else 0.0
