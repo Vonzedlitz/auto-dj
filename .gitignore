@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+*.pyc
+*.wav
+.autodd-cache.json
+dist/
+build/
+*.egg-info/

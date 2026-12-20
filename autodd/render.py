@@ -1,0 +1,173 @@
+"""Render the final mix: decode -> tempo-match (rubberband) -> crossfade -> write.
+
+Pipeline per track:
+  1. ffmpeg decodes any format to a float32 WAV at the render sample rate.
+  2. rubberband (R3 engine) time-stretches it to the target BPM (no pitch shift).
+  3. numpy assembles the mix: equal-power crossfades of `crossfade_beats` beats,
+     aligned so each fade-out completes on a beat of the outgoing track.
+
+Known v0 limitation: the outgoing track is cut at the crossfade point, so track
+outros are truncated rather than played out. Outro-aware transitions are v1.
+"""
+
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+import soundfile as sf
+
+from .analysis.track import Analysis
+
+DEFAULT_SR = 44100
+
+# output extension -> ffmpeg encode args (None = write WAV directly)
+_ENCODE = {
+    ".wav": None,
+    ".mp3": ["-c:a", "libmp3lame", "-b:a", "320k"],
+    ".flac": ["-c:a", "flac"],
+    ".ogg": ["-c:a", "libvorbis", "-q:a", "6"],
+    ".opus": ["-c:a", "libopus", "-b:a", "320k"],
+}
+
+
+def _decode_to_wav(src: Path, dst: Path, sr: int) -> None:
+    subprocess.run(
+        ["ffmpeg", "-v", "error", "-y", "-i", str(src),
+         "-ac", "2", "-ar", str(sr), "-c:a", "pcm_f32le", str(dst)],
+        check=True,
+    )
+
+
+def _stretch_with_rubberband(src: Path, dst: Path, tempo_ratio: float) -> None:
+    """tempo_ratio = target_bpm / source_bpm. R3 engine, tempo only (no pitch)."""
+    # rubberband prints "Using time ratio ..." to stderr even with -q; capture
+    # it and only surface if the process actually fails.
+    proc = subprocess.run(
+        ["rubberband", "-q", "-3", "-T", f"{tempo_ratio:.6f}",
+         str(src), str(dst)],
+        stdout=subprocess.DEVNULL,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"rubberband failed on {src.name}: {proc.stderr.strip()}")
+
+
+def _load_stereo(path: Path, sr: int) -> np.ndarray:
+    """Load as (channels, samples) float32, always 2 channels."""
+    data, file_sr = sf.read(str(path), dtype="float32", always_2d=True)
+    # sf.read(always_2d=True) gives (frames, channels); normalize to (channels, frames)
+    data = data.T
+    if file_sr != sr:
+        raise RuntimeError(f"{path}: expected {sr} Hz, got {file_sr} Hz")
+    if data.shape[0] == 1:  # mono -> stereo
+        data = np.repeat(data, 2, axis=0)
+    return np.ascontiguousarray(data)
+
+
+def render_mix(
+    analyses: list[Analysis],
+    out_path: Path,
+    target_bpm: float | None = None,
+    crossfade_beats: int = 16,
+    sr: int = DEFAULT_SR,
+) -> Path:
+    """Render the ordered tracks into one continuous mix. Returns out_path."""
+    if len(analyses) < 2:
+        raise ValueError("need at least 2 tracks to mix")
+    if crossfade_beats < 1:
+        raise ValueError("crossfade_beats must be >= 1")
+
+    bpms = [a.bpm for a in analyses if a.bpm > 0]
+    if target_bpm is None:
+        target_bpm = float(np.median(bpms)) if bpms else 120.0
+    if target_bpm <= 0:
+        raise ValueError("target_bpm must be positive")
+
+    overlap_sec = crossfade_beats * 60.0 / target_bpm
+
+    with tempfile.TemporaryDirectory(prefix="autodd-") as tmpdir:
+        tmp = Path(tmpdir)
+
+        # 1+2. decode and tempo-match every track
+        stretched: list[np.ndarray] = []
+        for i, a in enumerate(analyses):
+            raw = tmp / f"{i:03d}_raw.wav"
+            _decode_to_wav(a.path, raw, sr)
+
+            # rubberband -T X means "tempo X times faster" -> duration / X.
+            tempo_ratio = target_bpm / a.bpm if a.bpm > 0 else 1.0
+            if abs(tempo_ratio - 1.0) < 0.003:
+                final = tmp / f"{i:03d}_final.wav"
+                raw.rename(final)
+            else:
+                final = tmp / f"{i:03d}_final.wav"
+                _stretch_with_rubberband(raw, final, tempo_ratio)
+
+            stretched.append(_load_stereo(final, sr))
+
+        # 3. assemble with beat-aligned equal-power crossfades
+        out = stretched[0]
+        for i, cur in enumerate(stretched[1:], start=1):
+            prev = analyses[i - 1]
+
+            # Beat grid of the outgoing track, rescaled into the render timeline
+            # (stretching by target/original compresses time by that factor).
+            scale = (prev.bpm / target_bpm) if prev.bpm > 0 else 1.0
+            beats = prev.beat_times_arr * scale
+            duration = prev.duration * scale
+
+            n_ov = min(int(round(overlap_sec * sr)), out.shape[-1], cur.shape[-1])
+            if n_ov <= 0:
+                out = np.concatenate([out, cur], axis=-1)
+                continue
+
+            # Start the fade on the last beat of the outgoing track that still
+            # leaves room for the full crossfade before the track ends.
+            if beats.size:
+                valid = beats[beats <= duration - overlap_sec]
+                t_cf = float(valid[-1]) if valid.size else max(0.0, duration - overlap_sec)
+            else:
+                t_cf = max(0.0, duration - overlap_sec)
+            t_cf = min(t_cf, max(0.0, duration - overlap_sec))
+
+            cut = int(round((t_cf + overlap_sec) * sr))
+            cut = max(n_ov, min(cut, out.shape[-1]))
+            out = out[:, :cut]
+
+            x = np.linspace(0.0, 1.0, n_ov, endpoint=False)
+            fade_out = np.cos(0.5 * np.pi * x)  # equal power: cos^2 + sin^2 = 1
+            fade_in = np.sin(0.5 * np.pi * x)
+
+            tail = out[:, -n_ov:] * fade_out
+            head = cur[:, :n_ov] * fade_in
+            mixed = tail + head
+            out = np.concatenate([out[:, :-n_ov], mixed, cur[:, n_ov:]], axis=-1)
+
+        # Peak safety: scale down only if the mix would clip.
+        peak = float(np.max(np.abs(out))) if out.size else 0.0
+        if peak > 1.0:
+            out = out / peak
+
+        # 4. write
+        out_path = Path(out_path)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        suffix = out_path.suffix.lower()
+        if suffix not in _ENCODE:
+            raise ValueError(f"unsupported output format: {suffix}")
+
+        data = np.asfortranarray(out.T)  # soundfile wants (samples, channels)
+        if _ENCODE[suffix] is None:
+            sf.write(str(out_path), data, sr, subtype="PCM_24")
+        else:
+            with tempfile.TemporaryDirectory(prefix="autodd-out-") as tmpdir2:
+                intermediate = Path(tmpdir2) / "mix.wav"
+                sf.write(str(intermediate), data, sr, subtype="PCM_24")
+                subprocess.run(
+                    ["ffmpeg", "-v", "error", "-y", "-i", str(intermediate),
+                     *_ENCODE[suffix], str(out_path)],
+                    check=True,
+                )
+
+    return out_path

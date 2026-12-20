@@ -1,0 +1,22 @@
+[project]
+name = "autodd"
+version = "0.1.0"
+description = "Generate continuous DJ mixes from a folder of tracks"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "librosa>=0.10",
+    "soundfile>=0.12",
+    "numpy>=1.26",
+    "scipy>=1.11",
+]
+
+[project.scripts]
+autodd = "autodd.cli:main"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["autodd"]
