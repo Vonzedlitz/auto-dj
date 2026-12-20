@@ -1,8 +1,9 @@
 """Generate synthetic test tracks for smoke-testing the pipeline.
 
-Creates two short electronic-style loops with clear keys and tempos:
+Creates three short electronic-style loops with clear keys and tempos:
   fixture_am_124.wav — A minor, 124 BPM
   fixture_em_128.wav — E minor, 128 BPM
+  fixture_cm_93.wav  — C minor, 93 BPM (tempo outlier for --bpm-anchor tests)
 
 Run: python tests/make_fixtures.py [outdir]
 """
@@ -72,13 +73,15 @@ def main() -> None:
     outdir = Path(sys.argv[1]) if len(sys.argv) > 1 else Path("tests/fixtures")
     outdir.mkdir(parents=True, exist_ok=True)
 
-    # A minor: A2 = 110 Hz ; E minor: E2 = 82.41 Hz
+    # A minor: A2 = 110 Hz ; E minor: E2 = 82.41 Hz ; C minor: C3 = 130.81 Hz
     am = make_track(124.0, 110.0)
     em = make_track(128.0, 82.41)
+    cm = make_track(93.0, 130.81)
 
     sf.write(outdir / "fixture_am_124.wav", am, SR)
     sf.write(outdir / "fixture_em_128.wav", em, SR)
-    print(f"wrote 2 fixtures to {outdir}/")
+    sf.write(outdir / "fixture_cm_93.wav", cm, SR)
+    print(f"wrote 3 fixtures to {outdir}/")
 
 
 if __name__ == "__main__":

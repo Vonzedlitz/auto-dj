@@ -5,8 +5,13 @@ import sys
 from pathlib import Path
 
 from .analysis import analyze_library
-from .arrange import describe_order, order_tracks
+from .arrange import apply_bpm_anchor, describe_order, order_tracks
 from .render import render_mix
+
+
+def _print_snaps(notes: list[tuple[str, float, float]]) -> None:
+    for name, old, new in notes:
+        print(f"  ~ snapped {name}: {old:.1f} -> {new:.1f} bpm")
 
 
 def _fmt_duration(seconds: float) -> str:
@@ -54,6 +59,7 @@ def cmd_arrange(args) -> int:
         print("need at least 2 tracks to arrange", file=sys.stderr)
         return 1
 
+    _print_snaps(apply_bpm_anchor(analyses, args.bpm_anchor))
     order = order_tracks(analyses, target_bpm=args.target_bpm)
     transitions = describe_order(order)
     _print_order(order, transitions)
@@ -71,6 +77,7 @@ def cmd_mix(args) -> int:
         print("need at least 2 tracks to mix", file=sys.stderr)
         return 1
 
+    _print_snaps(apply_bpm_anchor(analyses, args.bpm_anchor))
     order = order_tracks(analyses, target_bpm=args.target_bpm)
     transitions = describe_order(order)
     print("mix order:")
@@ -102,6 +109,9 @@ def main(argv: list[str] | None = None) -> int:
     p_arr = sub.add_parser("arrange", help="print the computed mix order")
     p_arr.add_argument("directory", type=Path)
     p_arr.add_argument("--target-bpm", type=float, default=None)
+    p_arr.add_argument("--bpm-anchor", type=float, default=None,
+                       help="snap doubtful BPMs (outliers vs library median) "
+                            "to the tempo variant closest to this value, e.g. 140")
     p_arr.add_argument("--no-cache", action="store_true")
     p_arr.set_defaults(func=cmd_arrange)
 
@@ -111,8 +121,11 @@ def main(argv: list[str] | None = None) -> int:
                        help="output file (.wav/.mp3/.flac/.ogg), default mix.wav")
     p_mix.add_argument("--target-bpm", type=float, default=None,
                        help="force a tempo for the whole mix (default: median BPM)")
-    p_mix.add_argument("--crossfade-beats", type=int, default=16,
-                       help="crossfade length in beats (default: 16 = 4 bars)")
+    p_mix.add_argument("--bpm-anchor", type=float, default=None,
+                       help="snap doubtful BPMs (outliers vs library median) "
+                            "to the tempo variant closest to this value, e.g. 140")
+    p_mix.add_argument("--crossfade-beats", type=int, default=32,
+                       help="crossfade length in beats (default: 32 = 8 bars)")
     p_mix.add_argument("--no-cache", action="store_true")
     p_mix.set_defaults(func=cmd_mix)
 

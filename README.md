@@ -32,6 +32,9 @@ uv run autodd arrange ~/Music/tracks
 # render one continuous mix
 uv run autodd mix ~/Music/tracks -o mix.mp3
 uv run autodd mix ~/Music/tracks -o mix.wav --target-bpm 126 --crossfade-beats 32
+
+# snap doubtful BPMs (outliers vs the library median) toward ~140
+uv run autodd mix ~/Music/tracks -o mix.wav --bpm-anchor 140
 ```
 
 Analysis results are cached in `.autodd-cache.json` next to your tracks (keyed

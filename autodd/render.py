@@ -70,7 +70,7 @@ def render_mix(
     analyses: list[Analysis],
     out_path: Path,
     target_bpm: float | None = None,
-    crossfade_beats: int = 16,
+    crossfade_beats: int = 32,
     sr: int = DEFAULT_SR,
 ) -> Path:
     """Render the ordered tracks into one continuous mix. Returns out_path."""
@@ -112,11 +112,15 @@ def render_mix(
         for i, cur in enumerate(stretched[1:], start=1):
             prev = analyses[i - 1]
 
+            # Outgoing track length in the render timeline, from the actual
+            # stretched audio (more robust than duration * scale).
+            prev_samples = stretched[i - 1].shape[-1]
+            duration = prev_samples / sr if sr else 0.0
+
             # Beat grid of the outgoing track, rescaled into the render timeline
             # (stretching by target/original compresses time by that factor).
             scale = (prev.bpm / target_bpm) if prev.bpm > 0 else 1.0
             beats = prev.beat_times_arr * scale
-            duration = prev.duration * scale
 
             n_ov = min(int(round(overlap_sec * sr)), out.shape[-1], cur.shape[-1])
             if n_ov <= 0:
@@ -124,15 +128,23 @@ def render_mix(
                 continue
 
             # Start the fade on the last beat of the outgoing track that still
-            # leaves room for the full crossfade before the track ends.
+            # leaves room for the full crossfade before the track ends. If the
+            # beat grid stops well before the end of the track (stale grid),
+            # fall back to the track's own end so it isn't truncated mid-way.
+            fade_end = max(0.0, duration - overlap_sec)
+            t_cf = fade_end
             if beats.size:
-                valid = beats[beats <= duration - overlap_sec]
-                t_cf = float(valid[-1]) if valid.size else max(0.0, duration - overlap_sec)
-            else:
-                t_cf = max(0.0, duration - overlap_sec)
-            t_cf = min(t_cf, max(0.0, duration - overlap_sec))
+                valid = beats[beats <= fade_end + 1e-9]
+                if valid.size:
+                    beat_period = 60.0 / prev.bpm if prev.bpm > 0 else 0.0
+                    if float(valid[-1]) >= fade_end - 4 * beat_period:
+                        t_cf = float(valid[-1])
 
-            cut = int(round((t_cf + overlap_sec) * sr))
+            # The outgoing track lives at the END of the accumulated mix; its
+            # local timeline starts at mix_offset. The cut/fade point computed
+            # above is local to the track, so shift it into mix time.
+            mix_offset = out.shape[-1] - prev_samples
+            cut = mix_offset + int(round((t_cf + overlap_sec) * sr))
             cut = max(n_ov, min(cut, out.shape[-1]))
             out = out[:, :cut]
 

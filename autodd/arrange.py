@@ -73,6 +73,45 @@ def order_tracks(analyses: list[Analysis], target_bpm: float | None = None) -> l
     return order
 
 
+# Tempo variants tried when snapping a doubtful BPM: half/double time and the
+# common meter-ratio errors (2:3, 3:4 and their inverses).
+_BPM_VARIANTS = (0.5, 2.0 / 3.0, 0.75, 1.0, 4.0 / 3.0, 1.5, 2.0)
+
+
+def apply_bpm_anchor(
+    analyses: list[Analysis],
+    anchor: float | None,
+    outlier_tolerance: float = BPM_TOLERANCE,
+) -> list[tuple[str, float, float]]:
+    """Snap doubtful BPMs toward a reference tempo, in place.
+
+    A track's detected BPM is 'doubtful' when it deviates from the library
+    median by more than `outlier_tolerance` (relative). Doubtful tracks keep
+    whichever tempo variant (half/double time, 2:3, 3:4, ...) is closest to
+    `anchor` — but only if that variant is actually closer to the anchor than
+    the raw detection, so confident outliers are left alone.
+
+    Returns a list of (track name, old bpm, new bpm) for tracks that were snapped.
+    """
+    notes: list[tuple[str, float, float]] = []
+    bpms = sorted(a.bpm for a in analyses if a.bpm > 0)
+    if anchor is None or anchor <= 0 or not bpms:
+        return notes
+
+    median = bpms[len(bpms) // 2]
+    for a in analyses:
+        if a.bpm <= 0:
+            continue
+        if abs(a.bpm - median) / median <= outlier_tolerance:
+            continue  # close enough to the library tempo — no doubt
+        best_ratio = min(_BPM_VARIANTS, key=lambda r: abs(a.bpm * r - anchor))
+        candidate = a.bpm * best_ratio
+        if abs(candidate - anchor) < abs(a.bpm - anchor):
+            notes.append((a.path.name, a.bpm, candidate))
+            a.bpm = candidate
+    return notes
+
+
 def describe_order(order: list[Analysis]) -> list[Transition]:
     """Describe the transitions between consecutive tracks in an order."""
     transitions = []
