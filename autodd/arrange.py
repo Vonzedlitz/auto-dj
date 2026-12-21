@@ -12,7 +12,7 @@ This is deliberately simple and transparent. Later ideas that slot in here:
 
 from dataclasses import dataclass
 
-from .analysis.track import Analysis
+from .analysis.track import Analysis, set_bpm
 from .camelot import compatibility
 
 # Score weights — tunable knobs.
@@ -108,7 +108,7 @@ def apply_bpm_anchor(
         candidate = a.bpm * best_ratio
         if abs(candidate - anchor) < abs(a.bpm - anchor):
             notes.append((a.path.name, a.bpm, candidate))
-            a.bpm = candidate
+            set_bpm(a, candidate)  # rescales the beat grid to the snapped tempo
     return notes
 
 

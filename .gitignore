@@ -2,7 +2,7 @@
 __pycache__/
 *.pyc
 *.wav
-.autodd-cache.json
+.autodd-cache.json*
 dist/
 build/
 *.egg-info/

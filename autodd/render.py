@@ -7,8 +7,14 @@ Pipeline per track:
      bass swap on the low band, each fade starting on a downbeat of the
      outgoing track.
 
-Known v0 limitation: the outgoing track is cut at the crossfade point, so track
-outros are truncated rather than played out. Outro-aware transitions are v1.
+Transitions are outro-aware when the outgoing track's structure is known
+(detected by analysis, or set via --set-section / .autodd-overrides.json):
+the fade window spans the track's real outro, the incoming track starts at
+its entry cue (default: its head) and builds through the outgoing track's
+end phase, and the outgoing track plays out to its audible end instead of
+being truncated. Without structure info the renderer falls back to the
+fixed crossfade-beats convention anchored at the outgoing track's audible
+end.
 """
 
 import subprocess
@@ -107,6 +113,29 @@ def _load_stereo(path: Path, sr: int) -> np.ndarray:
     return np.ascontiguousarray(data)
 
 
+def _fade_start_seconds(beats: np.ndarray, audible_end: float,
+                        overlap_sec: float, bpm: float) -> float:
+    """Fade-start position on the outgoing track's own (render) timeline.
+
+    Anchored at the track's audible end minus the transition window, snapped
+    to the last downbeat at or before that point when the beat grid is
+    trustworthy there (downbeats = every 4th beat from the first detected
+    beat, assuming 4/4). If the grid stops well before the end of the track
+    (stale grid), the plain time position is used so the track isn't
+    truncated mid-way.
+    """
+    fallback = max(0.0, audible_end - overlap_sec)
+    if beats.size == 0 or bpm <= 0:
+        return fallback
+    grid = beats[::4] if beats.size >= 8 else beats
+    valid = grid[grid <= fallback + 1e-9]
+    if valid.size:
+        beat_period = 60.0 / bpm
+        if float(valid[-1]) >= fallback - 4 * beat_period:
+            return float(valid[-1])
+    return fallback
+
+
 def render_mix(
     analyses: list[Analysis],
     out_path: Path,
@@ -125,8 +154,6 @@ def render_mix(
         target_bpm = float(np.median(bpms)) if bpms else 120.0
     if target_bpm <= 0:
         raise ValueError("target_bpm must be positive")
-
-    overlap_sec = crossfade_beats * 60.0 / target_bpm
 
     with tempfile.TemporaryDirectory(prefix="autodd-") as tmpdir:
         tmp = Path(tmpdir)
@@ -165,26 +192,28 @@ def render_mix(
             scale = (prev.bpm / target_bpm) if prev.bpm > 0 else 1.0
             beats = prev.beat_times_arr * scale
 
+            # The outgoing track's audible end: trim a near-silent tail so dead
+            # air never lands inside the next transition.
+            tail_silence_sec = prev.tail_silence_beats * 60.0 / target_bpm
+            audible_end = min(duration, max(0.0, duration - tail_silence_sec))
+
+            # Transition window: the outgoing track's declared/detected outro
+            # when known — the incoming track builds through the outgoing
+            # track's end phase (Mixxx-style); otherwise the fixed
+            # crossfade-beats convention anchored at the audible end.
+            if prev.outro_beats > 0:
+                overlap_sec = prev.outro_beats * 60.0 / target_bpm
+            else:
+                overlap_sec = crossfade_beats * 60.0 / target_bpm
+
             n_ov = min(int(round(overlap_sec * sr)), out.shape[-1], cur.shape[-1])
             if n_ov <= 0:
                 out = np.concatenate([out, cur], axis=-1)
                 continue
 
             # Start the fade on the last downbeat of the outgoing track that
-            # still leaves room for the full crossfade before the track ends.
-            # Downbeats = every 4th beat from the track's first beat (assumes
-            # 4/4 with the first detected beat as the downbeat). If the beat
-            # grid stops well before the end of the track (stale grid), fall
-            # back to the track's own end so it isn't truncated mid-way.
-            fade_end = max(0.0, duration - overlap_sec)
-            t_cf = fade_end
-            if beats.size:
-                grid = beats[::4] if beats.size >= 8 else beats
-                valid = grid[grid <= fade_end + 1e-9]
-                if valid.size:
-                    beat_period = 60.0 / prev.bpm if prev.bpm > 0 else 0.0
-                    if float(valid[-1]) >= fade_end - 4 * beat_period:
-                        t_cf = float(valid[-1])
+            # still leaves room for the full transition before its audible end.
+            t_cf = _fade_start_seconds(beats, audible_end, overlap_sec, prev.bpm)
 
             # The outgoing track lives at the END of the accumulated mix; its
             # local timeline starts at mix_offset. The cut/fade point computed
@@ -194,15 +223,21 @@ def render_mix(
             cut = max(n_ov, min(cut, out.shape[-1]))
             out = out[:, :cut]
 
-            # Phase-lock the incoming track: shift it so its first detected beat
-            # lands exactly on the outgoing track's fade-start downbeat. Both
-            # grids then run at the target tempo with beat 0 coincident, so the
-            # kicks stay locked through the whole transition.
+            # Phase-lock the incoming track: shift it so its entry point lands
+            # exactly on the outgoing track's fade-start downbeat. The entry
+            # point is the track's cue (entry_beats, counted in its own grid)
+            # when set, else its first detected beat. Both grids then run at
+            # the target tempo with the entry beat coincident, so the kicks
+            # stay locked through the whole transition.
             head_start = 0
-            if nxt.beat_times and nxt.bpm > 0:
+            if nxt.entry_beats > 0 and nxt.beat_times:
+                idx = min(nxt.entry_beats, len(nxt.beat_times) - 1)
+                t_entry = nxt.beat_times[idx] * (nxt.bpm / target_bpm) if nxt.bpm > 0 else 0.0
+                head_start = int(round(t_entry * sr))
+            elif nxt.beat_times and nxt.bpm > 0:
                 t_first = nxt.beat_times[0] * (nxt.bpm / target_bpm)
                 head_start = int(round(t_first * sr))
-                head_start = max(0, min(head_start, cur.shape[-1] - n_ov))
+            head_start = max(0, min(head_start, cur.shape[-1] - n_ov))
 
             mixed = _transition(out[:, -n_ov:], cur[:, head_start : head_start + n_ov],
                                 sr, swap_samples)
